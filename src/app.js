@@ -391,6 +391,13 @@ async function loadHist() {
     DIDX = new Map(DATES.map((d, i) => [d, i]));
     if (!F.hasta || F.per !== 'CUST') setPeriodo(F.per);
     $('eList').innerHTML = [...new Set(HIST.map(o => o.emp))].sort().map(n => `<option value="${esc(n)}">`).join('');
+    // Curva soberana desde BYMA: se espera hasta 10 s; si tarda más, se dibuja con el Sheet y se actualiza al llegar.
+    overlay('Cargando curva soberana (BYMA)…');
+    let listo = false;
+    const pSob = loadSobBYMA().then(() => { if (listo && (view === 'emisores' || view === 'curvas')) render(); })
+      .catch(e => { SOB_STAT = { src: 'sheet', err: e.message }; updSobStat(); });
+    await Promise.race([pSob, new Promise(r => setTimeout(r, 10000))]); listo = true;
+    updSobStat();
     overlay(null);
     render();
   } catch (e) { overlay('Error al cargar datos: ' + esc(e.message), true); }
@@ -696,6 +703,9 @@ function parseSob(text) {
     if (!by.has(iso)) by.set(iso, []);
     by.get(iso).push({ tk: g(r, 'TICKER'), tipo, d, tea });
   }
+  SOB_SHEET = by; sobFromMap(by);
+}
+function sobFromMap(by) {
   SOB = new Map(); for (const [iso, pts] of by) { const c = fitSob(pts); if (c) SOB.set(iso, c); }
   SOB_DATES = [...SOB.keys()].sort();
 }
@@ -728,6 +738,154 @@ function solve3(A, b) {
 // curva soberana vigente a una fecha (último cierre ≤ fecha, hasta 7 días antes)
 function sobAt(iso) { let lo = 0, hi = SOB_DATES.length - 1, k = -1; while (lo <= hi) { const m = (lo + hi) >> 1; if (SOB_DATES[m] <= iso) { k = m; lo = m + 1; } else hi = m - 1; } if (k < 0) return null; const d = SOB_DATES[k]; return difD(d, iso) <= 7 ? { ...SOB.get(d), date: d } : null; }
 const difD = (a, b) => Math.round((new Date(b + 'T12:00:00') - new Date(a + 'T12:00:00')) / 864e5);
+
+// ── Curva soberana desde BYMA, en el navegador ───────────────────────────────
+// BYMA bloquea a los servidores de Google (Apps Script) desde nov-2026, pero responde al navegador.
+// Fuente oficial: BYMA Open Data (panel T+1 del día + cierres diarios). Condiciones de emisión y feriados: Sheet.
+// Convenciones iguales a Soberana.gs: liquidación T+1 hábil; pago = hábil siguiente al vencimiento;
+// pago final = 100·(1+TEM)^(días 30/360 US / 30); TEA = (VF/P)^(365/días) − 1.
+const BYMA_URL = 'https://open.bymadata.com.ar/vanoms-be-core/rest/api/bymadata/free/';
+const ESP_GID = '81035590', FER_GID = '1938014088';   // pestañas soberana_especies y feriados (publicadas como CSV)
+const SOB_RE = /^[ST]\d{2}[EFMAYJLGSOND]\d$/;
+const SOB_LIVE_MS = 5 * 60 * 1000;
+let SOB_SHEET = new Map(), SOB_STAT = { src: 'sheet' }, SOB_BY = null;
+const isoAR = (ms = Date.now()) => new Date(ms - 3 * 3600e3).toISOString().slice(0, 10);
+const hhmmAR = (ms = Date.now()) => new Date(ms - 3 * 3600e3).toISOString().slice(11, 16);
+async function bymaJSON(path, body, ms = 12000) {
+  for (let k = 0; k < 3; k++) {
+    const ac = new AbortController(), t = setTimeout(() => ac.abort(), ms);
+    try {
+      const r = await fetch(BYMA_URL + path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ac.signal } : { signal: ac.signal });
+      if (r.ok) return await r.json();
+      if (k === 2) throw new Error('HTTP ' + r.status);
+    } catch (e) { if (k === 2) throw e; }
+    finally { clearTimeout(t); }
+    await new Promise(r => setTimeout(r, 600 * (k + 1)));
+  }
+}
+async function enLotes(items, n, fn) { const out = []; for (let i = 0; i < items.length; i += n) out.push(...await Promise.allSettled(items.slice(i, i + n).map(fn))); return out; }
+async function bymaPanel() {
+  const out = [];
+  for (const p of ['lebacs', 'public-bonds']) {
+    let pc = 1;
+    for (let pg = 1; pg <= pc && pg <= 10; pg++) {
+      const j = await bymaJSON(p, { excludeZeroPxAndQty: false, T1: true, T0: false, T2: false, page_number: pg });
+      pc = (j.content && j.content.page_count) || 1;
+      (j.data || []).forEach(x => { if (SOB_RE.test(x.symbol) && String(x.settlementType) === '2') out.push(x); });
+    }
+  }
+  const seen = new Set(); return out.filter(x => !seen.has(x.symbol) && seen.add(x.symbol));
+}
+async function bymaFicha(sym) {
+  const j = await bymaJSON('bnown/fichatecnica/especies/general', { symbol: sym, Content_Type: 'application/json' });
+  const d = j && j.data && j.data[0]; if (!d) return null;
+  const txt = String(d.interes || ''); const m = txt.match(/mensual[^\d]*([\d.,]+)\s*%/i) || txt.match(/(\d+[.,]\d+)\s*%/);
+  return { emi: String(d.fechaEmision || '').slice(0, 10), vto: String(d.fechaVencimiento || '').slice(0, 10), tem: m ? parseFloat(m[1].replace(',', '.')) : NaN };
+}
+async function bymaHist(sym, desde) {
+  const from = Math.floor(new Date(desde + 'T00:00:00-03:00').getTime() / 1000), to = Math.floor(Date.now() / 1000);
+  const j = await bymaJSON('chart/historical-series/history?symbol=' + encodeURIComponent(sym + ' 24HS') + '&resolution=D&from=' + from + '&to=' + to);
+  if (!j || j.s !== 'ok') return [];
+  return j.t.map((t, i) => [isoAR(t * 1000 + 3 * 3600e3), j.c[i]]).filter(r => r[1] > 0);   // t = 00:00 hora AR
+}
+function dias360(a, b) {
+  let [y1, m1, d1] = a.split('-').map(Number), [y2, m2, d2] = b.split('-').map(Number);
+  const finFeb = (y, m, d) => m === 2 && d === new Date(y, 2, 0).getDate();
+  if (finFeb(y1, m1, d1) && finFeb(y2, m2, d2)) d2 = 30;
+  if (finFeb(y1, m1, d1)) d1 = 30;
+  if (d2 === 31 && d1 >= 30) d2 = 30;
+  if (d1 === 31) d1 = 30;
+  return (y2 - y1) * 360 + (m2 - m1) * 30 + (d2 - d1);
+}
+const pagoFinal = (emi, vto, tem) => 100 * Math.pow(1 + tem / 100, dias360(emi, vto) / 30);
+async function sobFeriados() {
+  try {
+    const rows = parseCSV(await fetchCSV(FER_GID)); const s = new Set(rows.slice(1).map(r => String(r[0] || '').trim()).filter(x => /^\d{4}-\d\d-\d\d$/.test(x)));
+    if (s.size) return s;
+  } catch (e) { }
+  const y = +isoAR().slice(0, 4), s = new Set();   // respaldo: ArgentinaDatos
+  for (const yy of [y - 1, y, y + 1]) { try { (await (await fetch('https://api.argentinadatos.com/v1/feriados/' + yy)).json()).forEach(f => s.add(f.fecha)); } catch (e) { } }
+  return s;
+}
+async function sobEspecies() {
+  const m = new Map();
+  try {
+    const rows = parseCSV(await fetchCSV(ESP_GID)); const h = {}; rows[0].forEach((c, i) => h[normTxt(c)] = i);
+    const g = (r, c) => (h[c] != null && h[c] < r.length) ? String(r[h[c]]).trim() : '';
+    rows.slice(1).forEach(r => {
+      const t = g(r, 'TICKER'); if (!t) return;
+      const e = { tipo: g(r, 'TIPO') || (t[0] === 'S' ? 'LECAP' : 'BONCAP'), emi: g(r, 'EMISION').slice(0, 10), vto: g(r, 'VENCIMIENTO').slice(0, 10), tem: parseNum(g(r, 'TEM %')), calc: parseNum(g(r, 'PAGO FINAL CALC')), man: parseNum(g(r, 'PAGO FINAL MANUAL')) };
+      e.vf = e.man > 0 ? e.man : e.calc > 0 ? e.calc : (e.emi && e.vto && e.tem > 0 ? pagoFinal(e.emi, e.vto, e.tem) : NaN);
+      m.set(t, e);
+    });
+  } catch (e) { }
+  return m;
+}
+// Arma {fecha → puntos} con liquidación T+1 y pago hábil siguiente
+function sobPuntos(tk, e, d, px, fer) {
+  const esH = x => { const w = new Date(x + 'T12:00:00').getDay(); return w !== 0 && w !== 6 && !fer.has(x); };
+  let liq = isoAdd(d, 1); while (!esH(liq)) liq = isoAdd(liq, 1);
+  let pago = e.vto; while (!esH(pago)) pago = isoAdd(pago, 1);
+  const dias = difD(liq, pago); if (dias < SOB_MIN_D || !(px > 0)) return null;
+  const g = e.vf / px; return { tk, tipo: e.tipo, d: dias, tea: (Math.pow(g, 365 / dias) - 1) * 100, px };
+}
+async function loadSobBYMA() {
+  const t0 = Date.now(), hoy = isoAR();
+  const desde = isoAdd(DATES.length ? DATES[0] : isoAdd(hoy, -90), -10);
+  const [fer, esp] = await Promise.all([sobFeriados(), sobEspecies()]);
+  let panel = []; try { panel = await bymaPanel(); } catch (e) { SOB_STAT = { src: 'sheet', err: 'panel BYMA: ' + e.message }; }
+  // Especies del panel sin condiciones en el Sheet → ficha BYMA
+  const faltan = panel.map(x => x.symbol).filter(t => !(esp.get(t) && esp.get(t).vf > 0));
+  await enLotes(faltan, 3, async t => {
+    const f = await bymaFicha(t);
+    if (f && f.emi && f.vto && isFinite(f.tem)) esp.set(t, { tipo: t[0] === 'S' ? 'LECAP' : 'BONCAP', emi: f.emi, vto: f.vto, tem: f.tem, vf: pagoFinal(f.emi, f.vto, f.tem), ficha: true });
+  });
+  const sinVF = panel.map(x => x.symbol).filter(t => !(esp.get(t) && esp.get(t).vf > 0));
+  // Cierres diarios
+  const tks = [...esp.entries()].filter(([t, e]) => e.vf > 0 && e.vto && e.vto >= desde).map(([t]) => t);
+  const res = await enLotes(tks, 3, t => bymaHist(t, desde));
+  const by = new Map(); let nOk = 0;
+  res.forEach((r, i) => {
+    if (r.status !== 'fulfilled') return; nOk++;
+    const t = tks[i], e = esp.get(t);
+    r.value.forEach(([d, c]) => { if (d < desde || d >= hoy) return; const p = sobPuntos(t, e, d, c, fer); if (p) { if (!by.has(d)) by.set(d, []); by.get(d).push(p); } });
+  });
+  if (!nOk && !panel.length) throw new Error(SOB_STAT.err || 'BYMA no respondió');
+  SOB_BY = { by, esp, fer, hoy, sinVF, nHist: nOk };
+  sobPanelHoy(panel);
+  SOB_STAT = { src: 'byma', at: Date.now(), ms: Date.now() - t0, sinVF, nHist: nOk, err: SOB_STAT.err };
+  updSobStat();
+  return true;
+}
+// Precios T+1 del día (último operado; si no operó, cierre) → curva de hoy. Se refresca cada 5 min en rueda.
+function sobPanelHoy(panel) {
+  const { by, esp, fer, hoy } = SOB_BY; const pts = [];
+  const esH = new Date(hoy + 'T12:00:00').getDay() % 6 !== 0 && !fer.has(hoy);
+  if (esH) panel.forEach(x => { const e = esp.get(x.symbol); if (!e || !(e.vf > 0)) return; const px = +x.trade > 0 ? +x.trade : +x.closingPrice > 0 ? +x.closingPrice : 0; const p = sobPuntos(x.symbol, e, hoy, px, fer); if (p) pts.push(p); });
+  const merged = new Map(SOB_SHEET);
+  for (const [d, p] of by) merged.set(d, p.concat((SOB_SHEET.get(d) || []).filter(q => q.tipo === 'CAUCION')));   // la caución del Sheet se muestra como referencia
+  if (pts.length) merged.set(hoy, pts.concat((SOB_SHEET.get(hoy) || []).filter(q => q.tipo === 'CAUCION')));
+  SOB_BY.live = pts.length; SOB_BY.liveAt = Date.now();
+  sobFromMap(merged);
+}
+async function refreshSobLive() {
+  if (!SOB_BY) return;
+  const hm = hhmmAR(); if (hm < '10:55' || hm > '17:20') return;
+  try { sobPanelHoy(await bymaPanel()); SOB_STAT.at = Date.now(); updSobStat(); } catch (e) { }
+}
+function updSobStat() {
+  const el = $('sobStat'); if (!el) return;
+  const last = SOB_DATES[SOB_DATES.length - 1], hoy = isoAR();
+  if (SOB_STAT.src === 'byma') {
+    const live = SOB_BY && SOB_BY.live && last === hoy;
+    el.className = 'sobst';
+    el.innerHTML = `<b>Curva soberana:</b> BYMA ${live ? `en vivo · ${hhmmAR(SOB_BY.liveAt)} (${SOB_BY.live} LECAP/BONCAP, liq. T+1)` : `· último cierre ${fmtD(last)}`} · histórico con cierres diarios BYMA`
+      + (SOB_STAT.sinVF.length ? ` · <span class="w">sin pago final: ${esc(SOB_STAT.sinVF.join(', '))} (completar en soberana_especies)</span>` : '');
+  } else {
+    el.className = 'sobst bad';
+    el.innerHTML = `<b>Curva soberana:</b> BYMA no respondió${SOB_STAT.err ? ' (' + esc(SOB_STAT.err) + ')' : ''}; se usa la pestaña soberana del Sheet, último cierre ${last ? fmtD(last) : '—'}.`;
+  }
+}
 
 // Curva base: TNA = a + b·ln(plazo), cada emisor pesa igual, con descarte de outliers (±OUT_PP)
 function fitEq(a) {
@@ -864,7 +1022,7 @@ function renderEmisores() {
   $('eBody').innerHTML = `
     <div class="kpis" id="eKpis"></div>
     <div class="row r-66">
-      <div class="card"><div class="ch"><div class="ct">Curva vs. ${esc(B0.label)}</div><div class="tools"><span class="cs">${B0.sob ? 'cierre ' + fmtD(E.base?.date || today) + ' · ' + (E.base?.n || 0) + ' letras' : 'base al ' + fmtD(today) + ' · ' + (E.base?.win || B0.win) + ' ruedas'}</span><div class="seg" id="ePtsHoy" title="Llevados a hoy: cada print se dibuja como base de hoy + su spread, comparable con la banda"><button data-h="1" class="${EMP.ptsHoy ? 'on' : ''}">Prints a hoy</button><button data-h="0" class="${EMP.ptsHoy ? '' : 'on'}">Tasa operada</button></div><div class="seg" id="eZoom"><button data-z="1" class="${EMP.zoom ? 'on' : ''}">Zoom</button><button data-z="0" class="${EMP.zoom ? '' : 'on'}">Ver todo</button></div><button class="ico" data-png="eCurve">PNG</button></div></div><div class="leg" id="eCurveLeg"></div><div class="chart" style="height:340px"><canvas id="eCurve"></canvas></div>
+      <div class="card"><div class="ch"><div class="ct">Curva vs. ${esc(B0.label)}</div><div class="tools"><span class="cs">${B0.sob ? ((SOB_BY && SOB_BY.live && (E.base?.date || today) === isoAR()) ? 'BYMA en vivo ' + hhmmAR(SOB_BY.liveAt) : 'cierre ' + fmtD(E.base?.date || today)) + ' · ' + (E.base?.n || 0) + ' letras' : 'base al ' + fmtD(today) + ' · ' + (E.base?.win || B0.win) + ' ruedas'}</span><div class="seg" id="ePtsHoy" title="Llevados a hoy: cada print se dibuja como base de hoy + su spread, comparable con la banda"><button data-h="1" class="${EMP.ptsHoy ? 'on' : ''}">Prints a hoy</button><button data-h="0" class="${EMP.ptsHoy ? '' : 'on'}">Tasa operada</button></div><div class="seg" id="eZoom"><button data-z="1" class="${EMP.zoom ? 'on' : ''}">Zoom</button><button data-z="0" class="${EMP.zoom ? '' : 'on'}">Ver todo</button></div><button class="ico" data-png="eCurve">PNG</button></div></div><div class="leg" id="eCurveLeg"></div><div class="chart" style="height:340px"><canvas id="eCurve"></canvas></div>
         <div class="ch" style="margin:8px 0 0"><label class="chk"><input type="checkbox" id="eShowBase"${EMP.showBase ? ' checked' : ''}> ${B0.sob ? 'mostrar LECAP / BONCAP (rombos) y caución (círculos, referencia)' : 'mostrar prints de ' + esc(B0.label.toLowerCase())}</label><span class="cs" id="eOut"></span></div>
         ${B0.note2 ? `<div class="kwarn" style="margin:6px 0 0">${esc(B0.note2)}</div>` : ''}${B0.note ? `<div class="kwarn" style="margin:6px 0 0">${esc(B0.note)} no tiene prints suficientes en las últimas ruedas: se usa ${esc(B0.label)} como base.</div>` : ''}<div class="hint">Línea blanca: ${B0.sob ? 'curva soberana de tasa fija (interpolación monótona entre LECAP/BONCAP desde ' + SOB_MIN_D + ' días, en TNA al plazo de cada cheque; debajo de la letra más corta, TEA constante)' : 'curva base de hoy'}. Con "Prints a hoy" cada operación se dibuja como base de hoy + el spread que tuvo ese día, así es comparable con la banda; con "Tasa operada" se ve la tasa real de cada día. Banda: dónde debería operar ${esc(E.n.slice(0, 30))} según su historia (base + su spread p25–p75 de cada plazo). Puntos en color: prints de las últimas 5 ruedas (anillo = último día); tenues: anteriores. <span class="ex">EXTRAPOLADA</span> = plazos con pocos prints en la base.</div></div>
       <div class="card"><div class="ch"><div class="ct">Spread vs. ${B0.sob ? 'soberana' : esc(B0.label)} por tramo</div><div class="tools"><div class="seg" id="eTrTab"></div><button class="ico" data-csv="eTr">CSV</button></div></div><div class="tbl-wrap"><table id="eTr" class="trt"></table></div>
@@ -1183,6 +1341,7 @@ function ping() {
 function startPresence() {
   if (!PRESENCE_URL) return;
   ping(); setInterval(ping, PRESENCE_MS);
+  setInterval(refreshSobLive, SOB_LIVE_MS);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') ping(); });
 }
 
