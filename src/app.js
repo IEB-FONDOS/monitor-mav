@@ -23,7 +23,7 @@ const trIdx = p => TR_HI.findIndex(h => p <= h);
 const TR_MID = [15, 45, 75, 105, 135, 165, 240];
 const MIN_TR_SPR = 10;                   // prints mínimos de un tramo para usar su propio spread
 // Presencia (solo se ve en el Sheet del administrador). Pegar acá la URL /exec de la Web App de Apps Script; vacío = desactivado.
-const PRESENCE_URL = '';
+const PRESENCE_URL = 'https://script.google.com/macros/s/AKfycbxORCQRSxcs2X9XQEV_8CFgCCmFzeeUF0mqZwMOBQJNwaODFCiOF9odRLhI9OJqUYDZ/exec';
 const PRESENCE_MS = 2 * 60 * 1000;
 
 // ── Dominio ───────────────────────────────────────────────────────────────────
@@ -1324,6 +1324,7 @@ function wireSpread() {
 }
 
 // ── Presencia anónima (sin UI) ────────────────────────────────────────────────
+const SESSION_ID = Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);   // una por apertura de la página
 function presenceId() {
   try { let id = localStorage.getItem('mmav_id'); if (!id) { id = Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4); localStorage.setItem('mmav_id', id); } return id; }
   catch (e) { return (window.__mmavId ||= Math.random().toString(36).slice(2, 12)); }
@@ -1336,12 +1337,12 @@ function navLabel() {
 }
 function ping() {
   if (!PRESENCE_URL || document.visibilityState !== 'visible') return;
-  try { fetch(PRESENCE_URL, { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ id: presenceId(), tab: view, nav: navLabel() }) }).catch(() => {}); } catch (e) {}
+  try { fetch(PRESENCE_URL, { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ id: presenceId(), sid: SESSION_ID, tab: view, nav: navLabel() }) }).catch(() => {}); } catch (e) {}
 }
 function startPresence() {
+  setInterval(refreshSobLive, SOB_LIVE_MS);   // curva soberana en vivo (independiente de la presencia)
   if (!PRESENCE_URL) return;
   ping(); setInterval(ping, PRESENCE_MS);
-  setInterval(refreshSobLive, SOB_LIVE_MS);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') ping(); });
 }
 
